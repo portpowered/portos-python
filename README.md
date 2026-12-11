@@ -110,14 +110,15 @@ modules are also imported on first access. `import portos` takes well under a se
 
 ## Regenerate
 
-`src/portos/_generated` is generated from the Port OS IR by
-[portos-sdkgen](../portos-sdkgen); never edit it by hand.
+`src/portos/_generated` is written only by
+[portos-sdkgen](https://github.com/portpowered/portos-sdkgen), from the `@portpowered/reference-data` release that
+[`contract.json`](contract.json) names, with the generator version it pins. CI regenerates and fails on any
+difference, so never edit it by hand. A daily workflow proposes newer contract releases; see
+[RELEASING.md](RELEASING.md).
 
 ```sh
-scripts/generate.sh                     # IR at ../_contract/portos.ir.json, sdkgen at ../portos-sdkgen
-# equivalent to:
-cd ../portos-sdkgen && go run ./cmd/portos-sdkgen emit --lang python \
-    --ir ../_contract/portos.ir.json --out ../portos-python/src/portos/_generated
+scripts/generate.sh                               # needs Go and bash
+PORTOS_SDKGEN=../portos-sdkgen scripts/generate.sh  # a local portos-sdkgen checkout instead of the pin
 ```
 
 ## Develop

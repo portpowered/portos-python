@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 import subprocess
 import sys
@@ -38,6 +39,7 @@ def test_lazy_models_resolve_references_on_first_use() -> None:
 
 
 def test_contract_constants() -> None:
-    assert portos.CONTRACT_VERSION.startswith("0.5.27")
+    pinned = json.loads((pathlib.Path(__file__).parents[1] / "contract.json").read_text())["referenceData"]
+    assert portos.CONTRACT_VERSION == pinned
     assert portos.SPEC_HASH.startswith("sha256:")
     assert "NOT_FOUND" in portos.ErrorFamilies.__dict__.values()

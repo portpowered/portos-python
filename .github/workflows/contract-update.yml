@@ -1,0 +1,60 @@
+name: Contract update
+
+# Daily: if @portpowered/reference-data has a newer release on the dist-tag, regenerate,
+# build and test here, then propose the change. Pull requests opened with GITHUB_TOKEN do not
+# trigger other workflows, so CI's checks run in this job before the pull request is opened.
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: reference-data dist-tag or exact version
+        default: next
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: contract-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - id: update
+        env:
+          TAG: ${{ inputs.tag || 'next' }}
+        run: bash scripts/generate.sh update --tag "$TAG" --summary "$RUNNER_TEMP/summary.md" | tee -a "$GITHUB_OUTPUT"
+      - name: Build and test (the same checks as CI)
+        id: checks
+        if: steps.update.outputs.changed == 'true'
+        continue-on-error: true
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -e '.[dev]'
+          "$RUNNER_TEMP/venv/bin/python" -m mypy
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -q -p no:cacheprovider
+      - name: Propose
+        if: steps.update.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.update.outputs.version }}
+          PREFIX: ${{ steps.update.outputs.prefix }}
+          CHECKS: ${{ steps.checks.outcome }}
+        run: bash scripts/propose-update.sh "$VERSION" "$PREFIX" "$RUNNER_TEMP/summary.md" "$CHECKS"
+      - name: Fail when the regenerated SDK does not build or pass its tests
+        if: steps.checks.outcome == 'failure'
+        run: exit 1
