@@ -27,6 +27,8 @@ dev = ["pytest>=8", "mypy>=1.10"]
 
 [project.urls]
 Homepage = "https://portoperatingsystem.com"
+Repository = "https://github.com/portpowered/portos-python"
+Issues = "https://github.com/portpowered/portos-python/issues"
 
 [tool.hatch.version]
 path = "src/portos/_version.py"
