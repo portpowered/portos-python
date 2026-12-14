@@ -1,40 +1,74 @@
-"""Authentication: static bearer token, token provider callback, OAuth refresh-token grant.
+"""Credentials: static token, token provider, refresh-token grant, client credentials; Bearer or DPoP.
 
-Every class is an ``httpx.Auth``, so it works with the sync and the async client alike.
-Tokens are never logged and never appear in ``repr``.
+Every class is an ``httpx.Auth``: the client asks it for the ``Authorization`` header before
+each request and shows it the response, so it can refresh once after a 401 or retry once with
+a fresh DPoP nonce. Token requests are yielded through the same ``httpx`` client, so they use
+your injected transport. Works with the sync and the async client alike. Tokens are never
+logged and never appear in ``repr``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import inspect
 import threading
 import time
 import typing as _t
-import urllib.parse
 
 import httpx
 
-from portos._errors import AuthError
+from portos._dpop import DPoP, needs_nonce
+from portos._oauth import ClientAuthMethod, TokenSet, _OAuthCore
 
-__all__ = ["BearerAuth", "TokenProviderAuth", "RefreshTokenAuth", "TokenSet"]
+__all__ = ["BearerAuth", "TokenProviderAuth", "RefreshTokenAuth", "ClientCredentialsAuth", "TokenSet"]
+
+
+def _authorize(request: httpx.Request, token: str, token_type: str, dpop: DPoP | None) -> None:
+    """Set ``Authorization`` (and ``DPoP``) for a resource request.
+
+    A ``DPoP`` token type sends ``Authorization: DPoP <token>`` plus a proof with ``ath``; a
+    ``Bearer`` token is unbound (RFC 9449 section 5) and is sent without a proof.
+    """
+    if token_type.lower() == "dpop":
+        if dpop is None:
+            raise ValueError("a DPoP-bound token needs dpop=DPoP(...)")
+        request.headers["Authorization"] = f"DPoP {token}"
+        request.headers["DPoP"] = dpop.proof(request.method, request.url, access_token=token)
+    else:
+        request.headers["Authorization"] = f"Bearer {token}"
+        if "DPoP" in request.headers:
+            del request.headers["DPoP"]
+
+
+def _wants_nonce(response: httpx.Response, token_type: str, dpop: DPoP | None) -> bool:
+    if dpop is None or token_type.lower() != "dpop":
+        return False
+    changed = dpop.update_nonce(response)
+    return needs_nonce(response) and changed
 
 
 class BearerAuth(httpx.Auth):
-    """A static access token."""
+    """A static access token (``port auth token``, ``PORTOS_ACCESS_TOKEN``).
 
-    def __init__(self, access_token: str) -> None:
+    Pass ``token_type="DPoP"`` and ``dpop=`` for a DPoP-bound token.
+    """
+
+    def __init__(self, access_token: str, *, token_type: str = "Bearer", dpop: DPoP | None = None) -> None:
         if not access_token:
             raise ValueError("access_token is empty")
         self._token = access_token
+        self._type = token_type
+        self._dpop = dpop
 
     def auth_flow(self, request: httpx.Request) -> _t.Generator[httpx.Request, httpx.Response, None]:
-        request.headers["Authorization"] = f"Bearer {self._token}"
-        yield request
+        _authorize(request, self._token, self._type, self._dpop)
+        response = yield request
+        if _wants_nonce(response, self._type, self._dpop):
+            _authorize(request, self._token, self._type, self._dpop)
+            yield request
 
     def __repr__(self) -> str:
-        return "BearerAuth(<redacted>)"
+        return f"BearerAuth(<redacted>, token_type={self._type!r})"
 
 
 class TokenProviderAuth(httpx.Auth):
@@ -65,140 +99,93 @@ class TokenProviderAuth(httpx.Auth):
         return "TokenProviderAuth(<provider>)"
 
 
-@dataclasses.dataclass(frozen=True)
-class TokenSet:
-    """Tokens returned by the token endpoint. ``repr`` hides the secrets."""
-
-    access_token: str = dataclasses.field(repr=False)
-    expires_at: float | None
-    refresh_token: str | None = dataclasses.field(default=None, repr=False)
-    scope: str | None = None
-    token_type: str = "Bearer"
+TokenFlow = _t.Generator[httpx.Request, httpx.Response, TokenSet]
 
 
-class RefreshTokenAuth(httpx.Auth):
-    """OAuth 2.0 refresh-token grant against the contract's token URL.
+class _OAuthTokenAuth(httpx.Auth):
+    """Caches a :class:`TokenSet`, renews it ``leeway`` seconds before expiry and once after a 401.
 
-    Gets an access token on first use, refreshes it ``leeway`` seconds before it expires
-    and once more when the API answers 401. A rotated refresh token replaces the old one;
-    ``on_tokens`` is called with every new :class:`TokenSet` so the caller can persist it.
-    Concurrent requests share one refresh (a lock per client kind; the second caller reuses
-    the first caller's new token).
+    Concurrent requests share one renewal (a lock per client kind; later callers reuse the
+    first caller's new token).
     """
 
     requires_response_body = True
 
     def __init__(
         self,
-        refresh_token: str,
+        oauth: _OAuthCore,
         *,
-        client_id: str,
-        client_secret: str | None = None,
-        token_url: str | None = None,
-        scope: str | None = None,
-        access_token: str | None = None,
-        expires_at: float | None = None,
-        on_tokens: _t.Callable[[TokenSet], None] | None = None,
-        clock: _t.Callable[[], float] = time.time,
-        leeway: float = 30.0,
+        tokens: TokenSet | None,
+        on_tokens: _t.Callable[[TokenSet], None] | None,
+        leeway: float,
+        dpop: DPoP | None,
     ) -> None:
-        if token_url is None:
-            from portos._generated import TOKEN_URL
-
-            token_url = TOKEN_URL
-        self._refresh_token = refresh_token
-        self._client_id = client_id
-        self._client_secret = client_secret
-        self._token_url = token_url
-        self._scope = scope
-        self._access = access_token
-        self._expires_at = expires_at
+        self._oauth = oauth
+        self._tokens = tokens
         self._on_tokens = on_tokens
-        self._clock = clock
         self._leeway = leeway
+        self._dpop = dpop if dpop is not None else oauth.dpop
         self._generation = 0
         self._sync_lock = threading.Lock()
         self._async_lock: asyncio.Lock | None = None
 
-    def __repr__(self) -> str:
-        return f"RefreshTokenAuth(client_id={self._client_id!r}, token_url={self._token_url!r})"
+    @property
+    def tokens(self) -> TokenSet | None:
+        """The current tokens (store ``tokens.refresh_token`` if you did not pass ``on_tokens``)."""
+        return self._tokens
 
-    # -- state ---------------------------------------------------------------
+    def _obtain(self) -> TokenFlow:  # pragma: no cover - abstract
+        raise NotImplementedError
 
-    def _valid(self) -> str | None:
-        if self._access is None:
+    def _valid(self) -> TokenSet | None:
+        t = self._tokens
+        if t is None:
             return None
-        if self._expires_at is not None and self._clock() >= self._expires_at - self._leeway:
+        if t.expires_at is not None and self._oauth.clock() >= t.expires_at - self._leeway:
             return None
-        return self._access
+        return t
 
-    def _refresh_request(self) -> httpx.Request:
-        form = {"grant_type": "refresh_token", "refresh_token": self._refresh_token, "client_id": self._client_id}
-        if self._client_secret:
-            form["client_secret"] = self._client_secret
-        if self._scope:
-            form["scope"] = self._scope
-        return httpx.Request(
-            "POST",
-            self._token_url,
-            content=urllib.parse.urlencode(form).encode(),
-            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
-        )
-
-    def _store(self, response: httpx.Response) -> str:
-        try:
-            data = response.json()
-        except ValueError:
-            data = {}
-        if response.status_code != 200 or not isinstance(data, dict) or not data.get("access_token"):
-            error = data.get("error") if isinstance(data, dict) else None
-            desc = data.get("error_description") if isinstance(data, dict) else None
-            raise AuthError(
-                f"token refresh failed: HTTP {response.status_code} {error or ''} {desc or ''}".strip(),
-                status=response.status_code,
-                error=error,
-            )
-        self._access = str(data["access_token"])
-        expires_in = data.get("expires_in")
-        self._expires_at = self._clock() + float(expires_in) if expires_in is not None else None
-        if data.get("refresh_token"):
-            self._refresh_token = str(data["refresh_token"])
+    def _store(self, tokens: TokenSet) -> TokenSet:
+        self._tokens = tokens
         self._generation += 1
         if self._on_tokens is not None:
-            self._on_tokens(
-                TokenSet(
-                    access_token=self._access,
-                    expires_at=self._expires_at,
-                    refresh_token=self._refresh_token,
-                    scope=data.get("scope"),
-                    token_type=str(data.get("token_type") or "Bearer"),
-                )
-            )
-        return self._access
+            self._on_tokens(tokens)
+        return tokens
 
-    # -- flows -----------------------------------------------------------------
+    def _apply(self, request: httpx.Request, tokens: TokenSet) -> None:
+        _authorize(request, tokens.access_token, tokens.token_type, self._dpop)
+
+    def _sync_obtain(self) -> TokenFlow:
+        flow = self._obtain()
+        try:
+            step = next(flow)
+            while True:
+                got = yield step
+                got.read()
+                step = flow.send(got)
+        except StopIteration as done:
+            return _t.cast(TokenSet, done.value)
 
     def sync_auth_flow(self, request: httpx.Request) -> _t.Generator[httpx.Request, httpx.Response, None]:
         generation = self._generation
-        token = self._valid()
-        if token is None:
+        tokens = self._valid()
+        if tokens is None:
             with self._sync_lock:
-                token = self._valid()
-                if token is None:
-                    response = yield self._refresh_request()
-                    response.read()
-                    token = self._store(response)
+                tokens = self._valid()
+                if tokens is None:
+                    tokens = self._store((yield from self._sync_obtain()))
                 generation = self._generation
-        request.headers["Authorization"] = f"Bearer {token}"
+        self._apply(request, tokens)
         response = yield request
+        if _wants_nonce(response, tokens.token_type, self._dpop):
+            self._apply(request, tokens)
+            response = yield request
         if response.status_code == 401:
             with self._sync_lock:
                 if self._generation == generation:
-                    refresh = yield self._refresh_request()
-                    refresh.read()
-                    self._store(refresh)
-                token = self._access or ""
-            request.headers["Authorization"] = f"Bearer {token}"
+                    self._store((yield from self._sync_obtain()))
+                tokens = _t.cast(TokenSet, self._tokens)
+            self._apply(request, tokens)
             yield request
 
     async def async_auth_flow(self, request: httpx.Request) -> _t.AsyncGenerator[httpx.Request, httpx.Response]:
@@ -206,23 +193,157 @@ class RefreshTokenAuth(httpx.Auth):
             self._async_lock = asyncio.Lock()
         lock = self._async_lock
         generation = self._generation
-        token = self._valid()
-        if token is None:
+        tokens = self._valid()
+        if tokens is None:
             async with lock:
-                token = self._valid()
-                if token is None:
-                    response = yield self._refresh_request()
-                    await response.aread()
-                    token = self._store(response)
+                tokens = self._valid()
+                if tokens is None:
+                    flow = self._obtain()
+                    try:
+                        step = next(flow)
+                        while True:
+                            got = yield step
+                            await got.aread()
+                            step = flow.send(got)
+                    except StopIteration as done:
+                        tokens = self._store(done.value)
                 generation = self._generation
-        request.headers["Authorization"] = f"Bearer {token}"
+        self._apply(request, tokens)
         response = yield request
+        if _wants_nonce(response, tokens.token_type, self._dpop):
+            self._apply(request, tokens)
+            response = yield request
         if response.status_code == 401:
             async with lock:
                 if self._generation == generation:
-                    refresh = yield self._refresh_request()
-                    await refresh.aread()
-                    self._store(refresh)
-                token = self._access or ""
-            request.headers["Authorization"] = f"Bearer {token}"
+                    flow = self._obtain()
+                    try:
+                        step = next(flow)
+                        while True:
+                            got = yield step
+                            await got.aread()
+                            step = flow.send(got)
+                    except StopIteration as done:
+                        self._store(done.value)
+                tokens = _t.cast(TokenSet, self._tokens)
+            self._apply(request, tokens)
             yield request
+
+
+class RefreshTokenAuth(_OAuthTokenAuth):
+    """OAuth 2.0 refresh-token grant.
+
+    Gets an access token on first use (or uses ``access_token`` until ``expires_at``),
+    refreshes it ``leeway`` seconds (default 60) before it expires and once more when the API
+    answers 401. Port OS rotates refresh tokens: ``on_tokens`` is called with every new
+    :class:`TokenSet` so you can persist ``refresh_token``. With ``dpop=`` every refresh
+    carries a proof (a DPoP-bound refresh token requires one from the same key).
+
+    Pass either ``client_id`` (+ ``client_secret`` for confidential clients) or ``oauth=``,
+    an :class:`OAuthClient` / :class:`AsyncOAuthClient` whose endpoints and settings to use.
+    """
+
+    def __init__(
+        self,
+        refresh_token: str,
+        *,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        client_auth_method: ClientAuthMethod | None = None,
+        token_url: str | None = None,
+        scope: str | None = None,
+        resource: str | None = None,
+        access_token: str | None = None,
+        expires_at: float | None = None,
+        token_type: str = "Bearer",
+        on_tokens: _t.Callable[[TokenSet], None] | None = None,
+        dpop: DPoP | None = None,
+        oauth: _OAuthCore | None = None,
+        clock: _t.Callable[[], float] = time.time,
+        leeway: float = 60.0,
+    ) -> None:
+        if oauth is None:
+            if not client_id:
+                raise ValueError("RefreshTokenAuth needs client_id (or oauth=)")
+            oauth = _OAuthCore(
+                client_id, client_secret, client_auth_method=client_auth_method, token_url=token_url, dpop=dpop, clock=clock
+            )
+        tokens = (
+            TokenSet(access_token=access_token, expires_at=expires_at, refresh_token=refresh_token, token_type=token_type)
+            if access_token
+            else None
+        )
+        super().__init__(oauth, tokens=tokens, on_tokens=on_tokens, leeway=leeway, dpop=dpop)
+        self._refresh_token = refresh_token
+        self._scope = scope
+        self._resource = resource
+
+    @classmethod
+    def from_tokens(
+        cls,
+        tokens: TokenSet,
+        oauth: _OAuthCore,
+        *,
+        on_tokens: _t.Callable[[TokenSet], None] | None = None,
+        leeway: float = 60.0,
+    ) -> RefreshTokenAuth:
+        """Continue from tokens you already have (for example the result of ``exchange_code``)."""
+        if not tokens.refresh_token:
+            raise ValueError("these tokens have no refresh_token")
+        return cls(
+            tokens.refresh_token,
+            oauth=oauth,
+            access_token=tokens.access_token,
+            expires_at=tokens.expires_at,
+            token_type=tokens.token_type,
+            on_tokens=on_tokens,
+            leeway=leeway,
+        )
+
+    def __repr__(self) -> str:
+        return f"RefreshTokenAuth(client_id={self._oauth.client_id!r}, token_url={self._oauth.token_url!r})"
+
+    def _obtain(self) -> TokenFlow:
+        tokens = yield from self._oauth._refresh_flow(self._refresh_token, self._scope, self._resource, self._dpop)
+        if tokens.refresh_token:
+            self._refresh_token = tokens.refresh_token
+        return tokens
+
+
+class ClientCredentialsAuth(_OAuthTokenAuth):
+    """OAuth 2.0 client credentials grant, for servers and automation (never in a browser or an app).
+
+    Fetches a token on first use, again ``leeway`` seconds before it expires and once after a 401.
+    ``client_auth_method`` is ``client_secret_basic`` (default) or ``client_secret_post``.
+    """
+
+    def __init__(
+        self,
+        client_id: str | None = None,
+        client_secret: str | None = None,
+        *,
+        scope: str | _t.Sequence[str] | None = None,
+        resource: str | None = None,
+        client_auth_method: ClientAuthMethod | None = None,
+        token_url: str | None = None,
+        on_tokens: _t.Callable[[TokenSet], None] | None = None,
+        dpop: DPoP | None = None,
+        oauth: _OAuthCore | None = None,
+        clock: _t.Callable[[], float] = time.time,
+        leeway: float = 60.0,
+    ) -> None:
+        if oauth is None:
+            if not client_id or not client_secret:
+                raise ValueError("ClientCredentialsAuth needs client_id and client_secret (or oauth=)")
+            oauth = _OAuthCore(
+                client_id, client_secret, client_auth_method=client_auth_method, token_url=token_url, dpop=dpop, clock=clock
+            )
+        super().__init__(oauth, tokens=None, on_tokens=on_tokens, leeway=leeway, dpop=dpop)
+        self._scope = scope if isinstance(scope, str) or scope is None else " ".join(scope)
+        self._resource = resource
+
+    def __repr__(self) -> str:
+        return f"ClientCredentialsAuth(client_id={self._oauth.client_id!r}, token_url={self._oauth.token_url!r})"
+
+    def _obtain(self) -> TokenFlow:
+        return (yield from self._oauth._client_credentials_flow(self._scope, self._resource, self._dpop))

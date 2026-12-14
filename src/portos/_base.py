@@ -144,6 +144,12 @@ def response_headers(value: object) -> _t.Optional[Mapping[str, str]]:
     return getattr(value, "_portos_headers", None)
 
 
+def request_id_of(value: object) -> _t.Optional[str]:
+    """The server's ``X-Request-ID`` for the response a returned model was decoded from, if any."""
+    headers = response_headers(value)
+    return headers.get("x-request-id") if headers is not None else None
+
+
 def etag_of(value: object) -> _t.Optional[str]:
     """The entity tag to send as ``If-Match`` / ``If-None-Match`` for a returned resource.
 
