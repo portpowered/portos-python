@@ -103,12 +103,31 @@ class ApiError(PortOSError):
 
 
 class AuthError(PortOSError):
-    """Getting or refreshing an access token failed."""
+    """Getting, refreshing or revoking a token failed, or an authorization response was refused.
 
-    def __init__(self, message: str, *, status: int | None = None, error: str | None = None) -> None:
+    ``error`` is the OAuth error code (``invalid_grant``, ``access_denied``, ``expired_token``,
+    ``invalid_state`` ...) and ``error_description`` the server's text. Never carries a secret.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        error: str | None = None,
+        error_description: str | None = None,
+        headers: httpx.Headers | None = None,
+    ) -> None:
         self.status = status
         self.error = error
+        self.error_description = error_description
+        self.headers = headers if headers is not None else httpx.Headers()
         super().__init__(message)
+
+    @property
+    def request_id(self) -> str | None:
+        """The server's request id, if it sent one."""
+        return self.headers.get("x-request-id")
 
 
 class PortOSConnectionError(PortOSError):

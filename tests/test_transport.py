@@ -80,28 +80,38 @@ def test_idempotent_retry_honors_retry_after_seconds_and_date(make_client, clock
 
 
 def test_backoff_without_retry_after_and_budget(make_client, clock) -> None:
-    client, rec = make_client(lambda r: ok({"code": "X", "family": "INTERNAL_SERVER_ERROR", "message": "m"}, 500))
+    client, rec = make_client(lambda r: ok({"code": "X", "family": "BAD_GATEWAY", "message": "m"}, 502))
     with pytest.raises(ApiError):
         client.endpoints.list_endpoints()
-    assert len(rec.requests) == 3 and clock.slept == [0.5, 1.0]
+    assert len(rec.requests) == 3 and clock.slept == [0.5, 1.0]  # 3 attempts by default
     rec.requests.clear()
     with pytest.raises(ApiError):
         client.endpoints.list_endpoints(options=RequestOptions(max_retries=0))
     assert len(rec.requests) == 1
+    client, rec = make_client(lambda r: ok({}, 500))  # 500 is not retryable by default
+    with pytest.raises(ApiError):
+        client.endpoints.list_endpoints()
+    assert len(rec.requests) == 1
+    client, rec = make_client(lambda r: ok({}, 500), retry=portos.RetryPolicy(retryable_statuses={500}, jitter=False))
+    with pytest.raises(ApiError):
+        client.endpoints.list_endpoints()
+    assert len(rec.requests) == 3
 
 
 QUERY = {"query": {}}
 
 
-def test_non_idempotent_retries_only_429_and_503(make_client) -> None:
-    client, rec = make_client(lambda r: ok({}, 500))
+def test_non_idempotent_requests_retry_only_with_an_idempotency_key(make_client) -> None:
+    client, rec = make_client(lambda r: ok({}, 429), idempotency_keys=False)
     with pytest.raises(ApiError):
-        client.endpoints.endpoint_query(body=QUERY)  # POST, not idempotent
+        client.endpoints.endpoint_query(body=QUERY)  # POST, not idempotent, no key
     assert len(rec.requests) == 1
     responses = [ok({}, 429), ok(page([endpoint(1)]))]
-    client, rec = make_client(lambda r: responses.pop(0))
-    assert len(client.endpoints.endpoint_query(body=QUERY).results) == 1
+    client, rec = make_client(lambda r: responses.pop(0), idempotency_keys=False)
+    opts = RequestOptions(idempotency_key="k1")
+    assert len(client.endpoints.endpoint_query(body=QUERY, options=opts).results) == 1
     assert len(rec.requests) == 2 and rec.body(0) == rec.body(1)
+    assert [r.headers["idempotency-key"] for r in rec.requests] == ["k1", "k1"]
 
 
 def test_network_errors_retry_when_idempotent(make_client) -> None:
@@ -120,7 +130,7 @@ def test_network_errors_retry_when_idempotent(make_client) -> None:
     def always(r: httpx.Request) -> httpx.Response:
         raise httpx.ReadError("reset", request=r)
 
-    client, rec = make_client(always)
+    client, rec = make_client(always, idempotency_keys=False)
     with pytest.raises(PortOSConnectionError):
         client.endpoints.endpoint_query(body=QUERY)
     assert len(rec.requests) == 1

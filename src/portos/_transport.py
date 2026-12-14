@@ -19,44 +19,80 @@ from portos._operation import Operation, RequestOptions
 
 __all__ = ["RetryPolicy", "build_request", "decode_response", "get_wire", "set_wire_path", "next_page_body"]
 
-_RETRY_IDEMPOTENT = frozenset({408, 429, 500, 502, 503, 504})
-_RETRY_ANY = frozenset({429, 503})
+DEFAULT_RETRYABLE_STATUSES = frozenset({429, 502, 503, 504})
 
 
 @dataclasses.dataclass(frozen=True)
 class RetryPolicy:
     """When and how long to wait before retrying.
 
-    - Idempotent operations (GET, PUT, DELETE, or an Idempotency-Key) retry on network
-      errors, timeouts and HTTP 408, 429, 500, 502, 503 and 504.
-    - Other operations retry only when the request cannot have been processed: a
-      connection that never opened, HTTP 429 and HTTP 503.
-    - The wait honors ``Retry-After`` (seconds or an HTTP date, capped at
-      ``max_retry_after``); otherwise it is exponential backoff with jitter.
+    Defaults: 3 attempts in all, backoff 0.5 s doubling to at most 8 s with jitter, retry on
+    HTTP 429, 502, 503 and 504, honour ``Retry-After``.
+
+    - Only retry-safe requests are retried: operations the contract marks idempotent, and
+      requests that carry an ``Idempotency-Key`` (the client adds one to every write).
+    - Network errors and timeouts retry the same requests; a connection that never opened
+      retries any request, since nothing was sent.
+    - The wait honours ``Retry-After`` (seconds or an HTTP date, capped at ``max_retry_after``);
+      otherwise it is ``initial_backoff * multiplier ** attempt``, capped at ``max_backoff``,
+      and with jitter a random value between half of that and all of it.
+
+    Attributes:
+        max_attempts: attempts in all, the first included (1 disables retries).
+        initial_backoff / max_backoff / multiplier: the exponential backoff, in seconds.
+        jitter: True (random), False (exact backoff) or a callable returning [0, 1) for tests.
+        retryable_statuses: HTTP statuses that are retried.
+        respect_retry_after: wait as long as ``Retry-After`` says.
+        max_retry_after: the longest ``Retry-After`` wait, in seconds.
+        max_retries: deprecated alias; sets ``max_attempts = max_retries + 1``.
     """
 
-    max_retries: int = 2
+    max_attempts: int = 3
     initial_backoff: float = 0.5
     max_backoff: float = 8.0
+    multiplier: float = 2.0
+    jitter: _t.Union[bool, _t.Callable[[], float]] = True
+    retryable_statuses: _t.AbstractSet[int] = DEFAULT_RETRYABLE_STATUSES
+    respect_retry_after: bool = True
     max_retry_after: float = 60.0
-    jitter: _t.Callable[[], float] = random.random
+    max_retries: int | None = None
 
-    def retry_status(self, op: Operation, status: int) -> bool:
-        return status in (_RETRY_IDEMPOTENT if op.idempotent else _RETRY_ANY)
+    def __post_init__(self) -> None:
+        if self.max_retries is not None:
+            object.__setattr__(self, "max_attempts", self.max_retries + 1)
+            object.__setattr__(self, "max_retries", None)
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        object.__setattr__(self, "retryable_statuses", frozenset(self.retryable_statuses))
 
-    def retry_exception(self, op: Operation, exc: Exception) -> bool:
+    @property
+    def retries(self) -> int:
+        """Retries after the first attempt (``max_attempts - 1``)."""
+        return self.max_attempts - 1
+
+    @staticmethod
+    def retry_safe(op: Operation, request: httpx.Request | None = None) -> bool:
+        return op.idempotent or (request is not None and "idempotency-key" in request.headers)
+
+    def retry_status(self, op: Operation, status: int, request: httpx.Request | None = None) -> bool:
+        return status in self.retryable_statuses and self.retry_safe(op, request)
+
+    def retry_exception(self, op: Operation, exc: Exception, request: httpx.Request | None = None) -> bool:
         if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
             return True
-        return op.idempotent and isinstance(exc, httpx.TransportError)
+        return isinstance(exc, httpx.TransportError) and self.retry_safe(op, request)
 
     def delay(self, attempt: int, response: httpx.Response | None, now: float) -> float:
         """Seconds to wait before retry number ``attempt + 1`` (attempt counts from 0)."""
-        if response is not None:
+        if response is not None and self.respect_retry_after:
             after = parse_retry_after(response.headers.get("retry-after"), now)
             if after is not None:
                 return min(max(after, 0.0), self.max_retry_after)
-        base = min(self.max_backoff, self.initial_backoff * (2**attempt))
-        return base * (0.5 + 0.5 * self.jitter())
+        base = min(self.max_backoff, self.initial_backoff * (self.multiplier**attempt))
+        if self.jitter is False:
+            return base
+        rand = random.random if self.jitter is True else self.jitter
+        return base * (0.5 + 0.5 * rand())
 
 
 def parse_retry_after(value: str | None, now: float) -> float | None:

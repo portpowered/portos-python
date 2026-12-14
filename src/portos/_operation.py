@@ -49,12 +49,14 @@ class RequestOptions:
     Attributes:
         timeout: Seconds for this request (overrides the client timeout).
         headers: Extra headers for this request.
-        max_retries: Retry budget for this request (overrides the client policy).
+        max_retries: Retries after the first attempt for this request (overrides the client policy).
+        idempotency_key: ``Idempotency-Key`` for this write (default: a fresh UUID per call).
     """
 
     timeout: float | None = None
     headers: _t.Mapping[str, str] | None = None
     max_retries: int | None = None
+    idempotency_key: str | None = None
 
 
 class _Requester(_t.Protocol):

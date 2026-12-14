@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 import os
 import platform
@@ -14,7 +15,9 @@ from collections.abc import Mapping
 
 import httpx
 
-from portos._auth import BearerAuth, RefreshTokenAuth, TokenProviderAuth
+from portos._auth import BearerAuth, ClientCredentialsAuth, RefreshTokenAuth, TokenProviderAuth
+from portos._dpop import DPoP
+from portos._hooks import RequestInfo, ResponseInfo, request_info, response_info
 from portos._base import etag_of
 from portos._capability import CapabilityMessage
 from portos._errors import ApiError, PortOSConnectionError, PortOSError
@@ -22,6 +25,7 @@ from portos._generated import CONTRACT_VERSION, DEFAULT_BASE_URL
 from portos._generated import models as _m
 from portos._generated.operations import AsyncGroups, SyncGroups
 from portos._operation import Operation, RequestOptions
+from portos._throttle import AsyncThrottle, SyncThrottle, Throttle
 from portos._transport import RetryPolicy, build_request, decode_response, get_wire, next_page_body
 from portos._version import __version__
 
@@ -45,6 +49,7 @@ def _make_auth(
     client_secret: str | None,
     auth: httpx.Auth | None,
     clock: _t.Callable[[], float],
+    dpop: DPoP | None = None,
 ) -> httpx.Auth | None:
     given = [x is not None for x in (access_token, token_provider, refresh_token, auth)]
     if sum(given) > 1:
@@ -56,8 +61,10 @@ def _make_auth(
     if refresh_token is not None:
         if not client_id:
             raise ValueError("refresh_token needs client_id")
-        return RefreshTokenAuth(refresh_token, client_id=client_id, client_secret=client_secret, clock=clock)
-    token = access_token or os.environ.get("PORTOS_ACCESS_TOKEN")
+        return RefreshTokenAuth(refresh_token, client_id=client_id, client_secret=client_secret, dpop=dpop, clock=clock)
+    if access_token is None and client_id and client_secret:
+        return ClientCredentialsAuth(client_id, client_secret, dpop=dpop, clock=clock)
+    token = access_token or os.environ.get("PORTOS_ACCESS_TOKEN") or os.environ.get("PORTOS_TOKEN")
     return BearerAuth(token) if token else None
 
 
@@ -188,20 +195,61 @@ class _Config:
         self,
         *,
         base_url: str | None,
-        max_retries: int,
+        max_retries: int | None,
         retry: RetryPolicy | None,
         clock: _t.Callable[[], float],
     ) -> None:
         self.base_url = (base_url or os.environ.get("PORTOS_BASE_URL") or DEFAULT_BASE_URL).rstrip("/")
-        self.retry = retry or RetryPolicy(max_retries=max_retries)
+        if retry is None:
+            retry = RetryPolicy() if max_retries is None else RetryPolicy(max_attempts=max_retries + 1)
+        elif max_retries is not None:
+            raise ValueError("pass max_retries or retry, not both")
+        self.retry = retry
         self.clock = clock
 
     def _policy(self, options: RequestOptions | None) -> RetryPolicy:
         if options is not None and options.max_retries is not None:
             import dataclasses
 
-            return dataclasses.replace(self.retry, max_retries=options.max_retries)
+            return dataclasses.replace(self.retry, max_attempts=options.max_retries + 1)
         return self.retry
+
+
+def _setup_http(
+    http: httpx.Client | httpx.AsyncClient,
+    base_url: str,
+    user_agent_extra: str | None,
+    headers: Mapping[str, str] | None,
+    on_request: _t.Callable[[RequestInfo], None] | None,
+    on_response: _t.Callable[[ResponseInfo], None] | None,
+) -> None:
+    http.base_url = httpx.URL(base_url)
+    http.headers["User-Agent"] = user_agent(user_agent_extra)
+    if headers:
+        http.headers.update(headers)
+    is_async = isinstance(http, httpx.AsyncClient)
+    hooks = http.event_hooks
+    if on_request is not None:
+        req_cb = on_request
+
+        def req_hook(request: httpx.Request) -> None:
+            req_cb(request_info(request))
+
+        async def areq_hook(request: httpx.Request) -> None:
+            req_cb(request_info(request))
+
+        hooks["request"].append(areq_hook if is_async else req_hook)
+    if on_response is not None:
+        resp_cb = on_response
+
+        def resp_hook(response: httpx.Response) -> None:
+            resp_cb(response_info(response))
+
+        async def aresp_hook(response: httpx.Response) -> None:
+            resp_cb(response_info(response))
+
+        hooks["response"].append(aresp_hook if is_async else resp_hook)
+    http.event_hooks = hooks
 
 
 _WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
@@ -215,6 +263,8 @@ def _with_idempotency_key(
     Port OS requires one on its writes; the same key is reused when the request is retried,
     so the server replays the first outcome instead of acting twice.
     """
+    if options is not None and options.idempotency_key is not None:
+        return {**(headers or {}), "Idempotency-Key": options.idempotency_key}
     if not enabled or not op.auth or op.method not in _WRITE_METHODS:
         return headers
     given = {k.lower() for k, v in (headers or {}).items() if v is not None}
@@ -238,17 +288,24 @@ class PortOS(SyncGroups, _Config):
     Common tasks have wrappers: :meth:`control`, :meth:`wait_for_result`, :meth:`find_endpoints`, :meth:`read_attributes`,
     :meth:`iter_subscriptions`, :meth:`upsert_subscription`, :meth:`delete_subscription`.
 
-    Auth (pick one; with none, ``PORTOS_ACCESS_TOKEN`` is used if set):
+    Auth (pick one; with none, ``PORTOS_ACCESS_TOKEN`` or ``PORTOS_TOKEN`` is used if set):
         access_token: a static bearer token.
         token_provider: a callable returning a token, called per request.
         refresh_token + client_id (+ client_secret): OAuth refresh-token grant.
-        auth: any ``httpx.Auth``.
+        client_id + client_secret (no refresh_token): client credentials grant.
+        auth: any ``httpx.Auth`` (``RefreshTokenAuth``, ``ClientCredentialsAuth``, ``BearerAuth`` ...).
+        dpop: a :class:`portos.DPoP` for the refresh-token and client-credentials shortcuts.
 
     Args:
         base_url: API base URL (default ``PORTOS_BASE_URL`` or the contract's first server).
-        timeout: seconds, or an ``httpx.Timeout``.
-        max_retries: retry budget per request (see :class:`portos.RetryPolicy`).
-        http_client: an ``httpx.Client`` to use (the caller closes it).
+        timeout: seconds, or an ``httpx.Timeout`` (separate connect/read/write/pool timeouts).
+        max_retries: retries after the first attempt (shortcut for ``retry=RetryPolicy(max_attempts=n + 1)``).
+        retry: a :class:`portos.RetryPolicy` (default 3 attempts, 0.5 s doubling to 8 s, 429/502/503/504).
+        throttle: a :class:`portos.Throttle` (max concurrent requests, requests per second); default off.
+        headers: default headers sent with every request.
+        on_request / on_response: observers called for every HTTP request and response (token
+            requests and retries included) with Authorization, DPoP and cookies redacted.
+        http_client: an ``httpx.Client`` to use (the caller closes it); token requests use it too.
         transport: an httpx transport (tests use ``httpx.MockTransport``).
         idempotency_keys: add a fresh ``Idempotency-Key`` header to authenticated writes that
             have none (default True; the same key is reused on retries).
@@ -264,10 +321,15 @@ class PortOS(SyncGroups, _Config):
         client_id: str | None = None,
         client_secret: str | None = None,
         auth: httpx.Auth | None = None,
+        dpop: DPoP | None = None,
         base_url: str | None = None,
         timeout: float | httpx.Timeout = 30.0,
-        max_retries: int = 2,
+        max_retries: int | None = None,
         retry: RetryPolicy | None = None,
+        throttle: Throttle | None = None,
+        headers: Mapping[str, str] | None = None,
+        on_request: _t.Callable[[RequestInfo], None] | None = None,
+        on_response: _t.Callable[[ResponseInfo], None] | None = None,
         http_client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         user_agent_extra: str | None = None,
@@ -276,13 +338,13 @@ class PortOS(SyncGroups, _Config):
         clock: _t.Callable[[], float] = time.time,
     ) -> None:
         _Config.__init__(self, base_url=base_url, max_retries=max_retries, retry=retry, clock=clock)
-        self._auth = _make_auth(access_token, token_provider, refresh_token, client_id, client_secret, auth, clock)
+        self._auth = _make_auth(access_token, token_provider, refresh_token, client_id, client_secret, auth, clock, dpop)
         self._sleep = sleep
         self._idempotency_keys = idempotency_keys
+        self._throttle = SyncThrottle(throttle, clock, sleep) if throttle else None
         self._owns_http = http_client is None
         self._http = http_client or httpx.Client(transport=transport, timeout=timeout)
-        self._http.base_url = httpx.URL(self.base_url)
-        self._http.headers["User-Agent"] = user_agent(user_agent_extra)
+        _setup_http(self._http, self.base_url, user_agent_extra, headers, on_request, on_response)
 
     def __repr__(self) -> str:
         return f"PortOS(base_url={self.base_url!r})"
@@ -305,14 +367,15 @@ class PortOS(SyncGroups, _Config):
         attempt = 0
         while True:
             try:
-                response = self._http.send(request, auth=auth) if auth else self._http.send(request)
+                with self._throttle.slot() if self._throttle else contextlib.nullcontext():
+                    response = self._http.send(request, auth=auth) if auth else self._http.send(request)
             except httpx.TransportError as exc:
-                if attempt >= policy.max_retries or not policy.retry_exception(op, exc):
+                if attempt >= policy.retries or not policy.retry_exception(op, exc, request):
                     raise PortOSConnectionError(f"{op.operation_id}: {type(exc).__name__}: {exc}") from exc
                 self._sleep(policy.delay(attempt, None, self.clock()))
                 attempt += 1
                 continue
-            if attempt < policy.max_retries and policy.retry_status(op, response.status_code):
+            if attempt < policy.retries and policy.retry_status(op, response.status_code, request):
                 response.close()
                 self._sleep(policy.delay(attempt, response, self.clock()))
                 attempt += 1
@@ -495,10 +558,15 @@ class AsyncPortOS(AsyncGroups, _Config):
         client_id: str | None = None,
         client_secret: str | None = None,
         auth: httpx.Auth | None = None,
+        dpop: DPoP | None = None,
         base_url: str | None = None,
         timeout: float | httpx.Timeout = 30.0,
-        max_retries: int = 2,
+        max_retries: int | None = None,
         retry: RetryPolicy | None = None,
+        throttle: Throttle | None = None,
+        headers: Mapping[str, str] | None = None,
+        on_request: _t.Callable[[RequestInfo], None] | None = None,
+        on_response: _t.Callable[[ResponseInfo], None] | None = None,
         http_client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         user_agent_extra: str | None = None,
@@ -507,13 +575,13 @@ class AsyncPortOS(AsyncGroups, _Config):
         clock: _t.Callable[[], float] = time.time,
     ) -> None:
         _Config.__init__(self, base_url=base_url, max_retries=max_retries, retry=retry, clock=clock)
-        self._auth = _make_auth(access_token, token_provider, refresh_token, client_id, client_secret, auth, clock)
+        self._auth = _make_auth(access_token, token_provider, refresh_token, client_id, client_secret, auth, clock, dpop)
         self._sleep = sleep
         self._idempotency_keys = idempotency_keys
+        self._throttle = AsyncThrottle(throttle, clock, sleep) if throttle else None
         self._owns_http = http_client is None
         self._http = http_client or httpx.AsyncClient(transport=transport, timeout=timeout)
-        self._http.base_url = httpx.URL(self.base_url)
-        self._http.headers["User-Agent"] = user_agent(user_agent_extra)
+        _setup_http(self._http, self.base_url, user_agent_extra, headers, on_request, on_response)
 
     def __repr__(self) -> str:
         return f"AsyncPortOS(base_url={self.base_url!r})"
@@ -536,14 +604,15 @@ class AsyncPortOS(AsyncGroups, _Config):
         attempt = 0
         while True:
             try:
-                response = await (self._http.send(request, auth=auth) if auth else self._http.send(request))
+                async with self._throttle.slot() if self._throttle else contextlib.nullcontext():
+                    response = await (self._http.send(request, auth=auth) if auth else self._http.send(request))
             except httpx.TransportError as exc:
-                if attempt >= policy.max_retries or not policy.retry_exception(op, exc):
+                if attempt >= policy.retries or not policy.retry_exception(op, exc, request):
                     raise PortOSConnectionError(f"{op.operation_id}: {type(exc).__name__}: {exc}") from exc
                 await self._sleep(policy.delay(attempt, None, self.clock()))
                 attempt += 1
                 continue
-            if attempt < policy.max_retries and policy.retry_status(op, response.status_code):
+            if attempt < policy.retries and policy.retry_status(op, response.status_code, request):
                 await response.aclose()
                 await self._sleep(policy.delay(attempt, response, self.clock()))
                 attempt += 1
