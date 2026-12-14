@@ -106,7 +106,7 @@ A DPoP-bound refresh token only works with the key it was bound to, so persist t
 from portos import DPoP, ECDPoPKey, PortOS, RefreshTokenAuth
 
 dpop = DPoP()                                    # a new P-256 key
-pem = dpop.key.private_pem()                     # store it as securely as the refresh token
+pem = dpop.private_pem()                         # store it as securely as the refresh token
 dpop = DPoP(ECDPoPKey.from_pem(pem))             # later: load the same key
 client = PortOS(auth=RefreshTokenAuth(refresh_token, client_id=client_id, dpop=dpop, on_tokens=save))
 ```

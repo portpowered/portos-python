@@ -3,6 +3,15 @@
 All notable changes to `portos` (PyPI). The SDK version is independent of the contract version
 (`portos.CONTRACT_VERSION`).
 
+## 0.2.1
+
+### Fixed
+
+- The README DPoP snippet (`dpop.key.private_pem()`) failed `mypy --strict` because `DPoP.key` is
+  typed as the `DPoPKey` protocol. Added `DPoP.private_pem(password=None)`, which the README now
+  uses; it raises `TypeError` for an injected key that cannot export itself. `DPoP.key` is unchanged.
+- A test type-checks the README DPoP snippet with mypy so this cannot regress.
+
 ## 0.2.0
 
 ### Added
