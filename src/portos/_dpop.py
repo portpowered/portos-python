@@ -164,6 +164,17 @@ class DPoP:
     def public_jwk(self) -> dict[str, str]:
         return dict(self._jwk)
 
+    def private_pem(self, password: bytes | None = None) -> bytes:
+        """The private key as PKCS#8 PEM, to persist it yourself (encrypted when ``password`` is set).
+
+        Only keys that can export themselves (the default :class:`ECDPoPKey`) support this; a key
+        you injected (KMS, TPM) raises ``TypeError``.
+        """
+        export = getattr(self.key, "private_pem", None)
+        if export is None:
+            raise TypeError("this DPoP key cannot export its private key")
+        return bytes(export(password))
+
     def thumbprint(self) -> str:
         """RFC 7638 thumbprint of the public key (the ``jkt`` tokens are bound to)."""
         return jwk_thumbprint(self._jwk)
